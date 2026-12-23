@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import re
 import subprocess
 import tempfile
@@ -25,6 +26,7 @@ from pedalboard.io import AudioFile
 
 INTERNAL_SR = 48000
 STREAM_CHUNK_FRAMES = INTERNAL_SR * 4  # 4 s stereo float32 (~1.5 MB per chunk)
+FAST_CLOUD_MODE = bool(os.getenv("RENDER"))
 
 AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}
 
@@ -135,9 +137,31 @@ PRESETS: dict[str, dict] = {
         "air_db": 0.0,
         "ir_style": "tile",
     },
+    "8d-audio": {
+        "label": "8D Audio",
+        "vibe": "Normal speed 360° binaural headphone orbit",
+        "speed": 1.00,
+        "dry_db": -2.2,
+        "wet_db": -6.4,
+        "rt60": 2.6,
+        "predelay_ms": 22.0,
+        "wet_hp": 190,
+        "wet_lp": 6400,
+        "bass_db": 1.4,
+        "bass_hz": 65,
+        "mud_hz": 240,
+        "mud_db": -1.0,
+        "air_db": 1.8,
+        "stereo_width": 1.30,
+        "autopan_hz": 0.14,
+        "autopan_depth": 0.88,
+        "binaural_itd_ms": 0.55,
+        "wet_chorus": True,
+        "ir_style": "hall",
+    },
     "8d-slowed": {
         "label": "8D Slowed + Reverb",
-        "vibe": "360° headphone orbit",
+        "vibe": "Slowed 360° binaural headphone orbit",
         "speed": 0.85,
         "dry_db": -2.0,
         "wet_db": -5.6,
@@ -152,7 +176,8 @@ PRESETS: dict[str, dict] = {
         "air_db": 1.6,
         "stereo_width": 1.25,
         "autopan_hz": 0.125,
-        "autopan_depth": 0.78,
+        "autopan_depth": 0.82,
+        "binaural_itd_ms": 0.55,
         "wet_chorus": True,
         "ir_style": "hall",
     },
@@ -482,6 +507,66 @@ def apply_8d_autopan(
     return np.vstack([audio[0] * gl, audio[1] * gr]).astype(np.float32)
 
 
+def _apply_8d_binaural_chunk(
+    chunk: np.ndarray,
+    prev_tail: Optional[np.ndarray],
+    sr: int,
+    rate_hz: float,
+    depth: float,
+    itd_ms: float,
+    offset: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Streaming 360° binaural 8D orbit:
+      - Constant-power ILD (left/right level sweep)
+      - Dynamic binaural ITD (up to ~0.55 ms far-ear Haas delay for out-of-head localization)
+      - Subtle front/back depth shading as the orbit passes behind the listener
+    """
+    n = chunk.shape[1]
+    max_itd_samples = max(0.0, (itd_ms / 1000.0) * sr)
+    lookback = int(math.ceil(max_itd_samples)) + 4
+
+    if prev_tail is None:
+        buf = chunk
+        tail_len = 0
+    else:
+        buf = np.concatenate([prev_tail, chunk], axis=1)
+        tail_len = prev_tail.shape[1]
+
+    theta = (2.0 * math.pi * rate_hz / sr) * (np.arange(n, dtype=np.float64) + float(offset))
+    x = np.sin(theta)  # -1 = left, +1 = right
+    z = np.cos(theta)  # +1 = front, -1 = behind
+
+    pan = 0.5 + 0.5 * depth * x
+    rear_shade = 1.0 - 0.14 * np.clip(-z, 0.0, 1.0)
+    gl = (np.cos(pan * (math.pi * 0.5)) * math.sqrt(2.0) * rear_shade).astype(np.float32)
+    gr = (np.sin(pan * (math.pi * 0.5)) * math.sqrt(2.0) * rear_shade).astype(np.float32)
+
+    if max_itd_samples > 0.0:
+        local_idx = np.arange(n, dtype=np.float64) + float(tail_len)
+        max_pos = buf.shape[1] - 1.0001
+        # Far ear gets subtle binaural arrival delay
+        delay_l = max_itd_samples * depth * np.clip(x, 0.0, 1.0)
+        delay_r = max_itd_samples * depth * np.clip(-x, 0.0, 1.0)
+
+        pos_l = np.clip(local_idx - delay_l, 0.0, max_pos)
+        i0_l = pos_l.astype(np.int64)
+        frac_l = (pos_l - i0_l).astype(np.float32)
+        sig_l = buf[0, i0_l] * (1.0 - frac_l) + buf[0, i0_l + 1] * frac_l
+
+        pos_r = np.clip(local_idx - delay_r, 0.0, max_pos)
+        i0_r = pos_r.astype(np.int64)
+        frac_r = (pos_r - i0_r).astype(np.float32)
+        sig_r = buf[1, i0_r] * (1.0 - frac_r) + buf[1, i0_r + 1] * frac_r
+    else:
+        sig_l = chunk[0]
+        sig_r = chunk[1]
+
+    out = np.vstack([sig_l * gl, sig_r * gr]).astype(np.float32)
+    next_tail = buf[:, -lookback:].copy()
+    return out, next_tail
+
+
 def apply_tape_wow(audio: np.ndarray, sr: int, rate_hz: float, depth_ms: float) -> np.ndarray:
     n = audio.shape[1]
     idx = np.arange(n, dtype=np.float64)
@@ -651,10 +736,11 @@ def _render_master_wav(
     slow_wav = work_dir / "slow_48k_f32.wav"
     stage_wav = work_dir / "stage_48k_f32.wav"
 
+    soxr_opts = "resampler=soxr:precision=24" if FAST_CLOUD_MODE else "resampler=soxr:precision=33:cheby=1"
     varispeed_af = (
         f"aformat=sample_rates=44100:channel_layouts=stereo,"
         f"asetrate={slowed_sr},"
-        f"aresample={INTERNAL_SR}:resampler=soxr:precision=33:cheby=1,"
+        f"aresample={INTERNAL_SR}:{soxr_opts},"
         f"apad=pad_dur={tail_pad:.2f}"
     )
     subprocess.run(
@@ -675,12 +761,14 @@ def _render_master_wav(
     stereo_width = cfg.get("stereo_width")
     autopan_hz = cfg.get("autopan_hz")
     autopan_depth = cfg.get("autopan_depth", 0.78)
+    binaural_itd_ms = float(cfg.get("binaural_itd_ms", 0.0))
 
     running_peak = 0.0
     sum_sq = 0.0
     total_samples = 0
     offset = 0
     wow_tail: Optional[np.ndarray] = None
+    pan_tail: Optional[np.ndarray] = None
 
     with AudioFile(str(slow_wav)) as af_in:
         sr = af_in.samplerate
@@ -702,7 +790,9 @@ def _render_master_wav(
                 if stereo_width is not None:
                     processed = apply_stereo_width(processed, stereo_width)
                 if autopan_hz:
-                    processed = apply_8d_autopan(processed, sr, autopan_hz, autopan_depth, offset=offset)
+                    processed, pan_tail = _apply_8d_binaural_chunk(
+                        processed, pan_tail, sr, autopan_hz, autopan_depth, binaural_itd_ms, offset
+                    )
                 if rain_tile is not None:
                     processed = _mix_rain_chunk(
                         processed, rain_tile, rain_level, offset, total_frames, sr
@@ -719,7 +809,7 @@ def _render_master_wav(
                 af_out.write(processed)
 
     slow_wav.unlink(missing_ok=True)
-    del board, rain_tile, wow_tail
+    del board, rain_tile, wow_tail, pan_tail
 
     peak = running_peak + 1e-12
     if peak > 0.891:
@@ -787,18 +877,30 @@ def _encode_final(
     cmd += ["-map_metadata", "1", "-metadata", f"title={tag_title}"]
 
     if out_format == "mp3":
-        cmd += ["-c:a", "libmp3lame", "-b:a", bitrate, "-compression_level", "0", "-id3v2_version", "3"]
+        # -compression_level 2 is LAME's high-quality fast mode (~3x faster than 0 at same bitrate)
+        cmd += ["-c:a", "libmp3lame", "-b:a", bitrate, "-compression_level", "2", "-id3v2_version", "3"]
     elif out_format == "alac":
         cmd += ["-c:a", "alac"]
     elif out_format == "aac":
         cmd += ["-c:a", "aac", "-b:a", bitrate]
     elif out_format == "flac":
-        cmd += ["-c:a", "flac", "-compression_level", "8"]
+        cmd += ["-c:a", "flac", "-compression_level", "5"]
     elif out_format == "wav":
         cmd += ["-c:a", "pcm_s24le"]
 
     cmd.append(str(dst))
     subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+
+
+def _starting_mp3_ladder(est_dur_s: float, max_bytes: int, has_cover: bool) -> list[str]:
+    """Skip MP3 bitrates guaranteed to exceed Discord's upload limit so we encode once."""
+    if est_dur_s <= 0:
+        return MP3_BITRATE_LADDER
+    overhead = 350_000 if has_cover else 80_000
+    usable_bytes = max(max_bytes - overhead, int(max_bytes * 0.85))
+    max_kbps = (usable_bytes * 8.0) / (est_dur_s * 1000.0)
+    filtered = [br for br in MP3_BITRATE_LADDER if int(br[:-1]) <= max_kbps + 8]
+    return filtered or [MP3_BITRATE_LADDER[-1]]
 
 
 def make_output_filename(src_name: str, preset_key: str, cfg: dict, out_format: str) -> tuple[str, str]:
@@ -807,6 +909,8 @@ def make_output_filename(src_name: str, preset_key: str, cfg: dict, out_format: 
     speed_str = f"{cfg['speed']:.2f}x"
     if preset_key == "car-bass":
         suffix_label = f"Car Bass {speed_str}"
+    elif preset_key == "8d-audio" and abs(cfg["speed"] - 1.0) < 1e-3:
+        suffix_label = "8D Audio"
     else:
         suffix_label = f"{base_label} {speed_str}"
     safe_suffix = re.sub(r"\s*/\s*", " - ", suffix_label)
@@ -858,8 +962,11 @@ def process_for_discord(
         chosen_bitrate = "320k" if out_format in {"mp3", "aac"} else "lossless"
         fell_back_from_lossless = False
 
+        est_dur = (info["duration"] / max(cfg["speed"], 0.1)) + min(max(cfg["rt60"] * 1.25, 2.5), 5.5)
+        mp3_ladder = _starting_mp3_ladder(est_dur, max_bytes, info["has_cover"])
+
         if out_format == "mp3":
-            for br in MP3_BITRATE_LADDER:
+            for br in mp3_ladder:
                 chosen_bitrate = br
                 _encode_final(proc_wav, src, dst, info, "mp3", br, tag_title)
                 if dst.stat().st_size <= max_bytes:
@@ -873,7 +980,7 @@ def process_for_discord(
                 _, mp3_filename = make_output_filename(src.name, preset_key, cfg, "mp3")
                 dst.unlink(missing_ok=True)
                 dst = out_dir / mp3_filename
-                for br in MP3_BITRATE_LADDER:
+                for br in mp3_ladder:
                     chosen_bitrate = br
                     _encode_final(proc_wav, src, dst, info, "mp3", br, tag_title)
                     if dst.stat().st_size <= max_bytes:

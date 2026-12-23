@@ -273,19 +273,27 @@ class QuickRemixView(discord.ui.View):
             log.exception("Quick remix failed")
             await interaction.followup.send(f"Failed to render remix: `{exc}`", ephemeral=True)
 
-    @discord.ui.button(label="Car Bass 0.91x", style=discord.ButtonStyle.primary, emoji="🚗")
+    @discord.ui.button(label="Car Bass 0.91x", style=discord.ButtonStyle.primary, emoji="🚗", row=0)
     async def btn_car_bass(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await self._rerender(interaction, preset_key="car-bass")
 
-    @discord.ui.button(label="Classic 0.85x", style=discord.ButtonStyle.secondary, emoji="🌙")
+    @discord.ui.button(label="8D Audio", style=discord.ButtonStyle.primary, emoji="🎧", row=0)
+    async def btn_8d_audio(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self._rerender(interaction, preset_key="8d-audio")
+
+    @discord.ui.button(label="Classic 0.85x", style=discord.ButtonStyle.secondary, emoji="🌙", row=0)
     async def btn_classic(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await self._rerender(interaction, preset_key="classic")
 
-    @discord.ui.button(label="Dreamy 0.80x", style=discord.ButtonStyle.secondary, emoji="☁️")
+    @discord.ui.button(label="Dreamy 0.80x", style=discord.ButtonStyle.secondary, emoji="☁️", row=0)
     async def btn_dreamy(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         await self._rerender(interaction, preset_key="dreamy")
 
-    @discord.ui.button(label="Slower (-0.05x)", style=discord.ButtonStyle.secondary, emoji="🐢")
+    @discord.ui.button(label="8D Slowed", style=discord.ButtonStyle.secondary, emoji="🌀", row=1)
+    async def btn_8d_slowed(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
+        await self._rerender(interaction, preset_key="8d-slowed")
+
+    @discord.ui.button(label="Slower (-0.05x)", style=discord.ButtonStyle.secondary, emoji="🐢", row=1)
     async def btn_slower(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         next_speed = round(max(0.55, self.current_speed - 0.05), 2)
         await self._rerender(
@@ -295,7 +303,7 @@ class QuickRemixView(discord.ui.View):
             bass_db=self.current_bass_db,
         )
 
-    @discord.ui.button(label="+1.5 dB Bass", style=discord.ButtonStyle.success, emoji="🔊")
+    @discord.ui.button(label="+1.5 dB Bass", style=discord.ButtonStyle.success, emoji="🔊", row=1)
     async def btn_more_bass(self, interaction: discord.Interaction, _: discord.ui.Button) -> None:
         next_bass = round(min(9.0, self.current_bass_db + 1.5), 1)
         await self._rerender(
@@ -487,7 +495,7 @@ async def cmd_slowed(
 
 @bot.tree.command(
     name="presets",
-    description="List all 11 studio slowed + reverb presets and their DSP settings",
+    description="List all 12 studio slowed, reverb & 8D presets and their DSP settings",
 )
 async def cmd_presets(interaction: discord.Interaction) -> None:
     embed = discord.Embed(

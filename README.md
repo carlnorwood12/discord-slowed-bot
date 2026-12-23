@@ -6,8 +6,8 @@ Discord bot powered by the exact **48 kHz / 32-bit float Spotify Pedalboard + 33
 
 | Command | What it does |
 | --- | --- |
-| `/slowed` | Attach any audio file (`.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`), pick one of 11 studio presets (default: **Car Bass 0.91x**), optionally tweak `speed`, `bass_db`, `wet_db`, `rt60`, or `output_format`, and get back the mastered file + 1-click remix buttons. |
-| `/presets` | Show all 11 studio presets (`car-bass`, `classic`, `subtle`, `dreamy`, `rnb-hall`, `bathroom`, `8d-slowed`, `vhs-tape`, `screwed`, `cathedral`, `rainy-night`). |
+| `/slowed` | Attach any audio file (`.mp3`, `.wav`, `.flac`, `.m4a`, `.aac`, `.ogg`, `.opus`), pick one of 12 studio presets (default: **Car Bass 0.91x**, including **8D Audio 1.00x**), optionally tweak `speed`, `bass_db`, `wet_db`, `rt60`, or `output_format`, and get back the mastered file + 1-click remix buttons. |
+| `/presets` | Show all 12 studio presets (`car-bass`, `classic`, `subtle`, `dreamy`, `rnb-hall`, `bathroom`, `8d-audio`, `8d-slowed`, `vhs-tape`, `screwed`, `cathedral`, `rainy-night`). |
 | `/play` | Render an uploaded track through the studio engine and stream it losslessly (`48 kHz` → `256 kbps Opus`) into your Voice Channel. |
 | `/skip`, `/stop`, `/leave` | Voice Channel playback controls. |
 
