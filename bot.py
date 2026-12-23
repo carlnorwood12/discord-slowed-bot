@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+import aiohttp
 from aiohttp import web
 import discord
 from discord import app_commands
@@ -894,8 +895,10 @@ async def cmd_leave(interaction: discord.Interaction) -> None:
 
 
 async def start_health_server(port: int) -> web.AppRunner:
-    """Tiny HTTP health server for Render Web Service checks and UptimeRobot keep-alive."""
-    async def handle_health(_: web.Request) -> web.Response:
+    """Tiny HTTP health server for Render Web Service checks and external keep-alive pings."""
+    async def handle_health(request: web.Request) -> web.Response:
+        ua = (request.headers.get("User-Agent") or "unknown")[:48]
+        log.info("Health ping: %s %s (ua=%s)", request.method, request.path, ua)
         return web.json_response(
             {
                 "status": "ok",
@@ -918,12 +921,34 @@ async def start_health_server(port: int) -> web.AppRunner:
     return runner
 
 
+async def _keep_alive_loop(external_url: str, interval_s: int = 480) -> None:
+    """Send an external HTTP GET ping to our own public Render URL every 8 min to prevent 15m idle sleep."""
+    target = f"{external_url.rstrip('/')}/health"
+    log.info("Starting built-in keep-alive pinger -> %s every %ds", target, interval_s)
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            await asyncio.sleep(interval_s)
+            try:
+                async with session.get(target, headers={"User-Agent": "SlowedBot-KeepAlive/1.0"}) as resp:
+                    await resp.read()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Self keep-alive ping failed: %s", exc)
+
+
 async def _run_bot(token: str) -> None:
     port_env = os.getenv("PORT", os.getenv("HEALTH_PORT", "")).strip()
     runner: Optional[web.AppRunner] = None
+    keep_alive_task: Optional[asyncio.Task[None]] = None
 
     if port_env.isdigit() and int(port_env) > 0:
         runner = await start_health_server(int(port_env))
+
+    external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    if external_url.startswith("http"):
+        keep_alive_task = asyncio.create_task(_keep_alive_loop(external_url))
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -936,6 +961,12 @@ async def _run_bot(token: str) -> None:
         async with bot:
             await bot.start(token)
     finally:
+        if keep_alive_task is not None:
+            keep_alive_task.cancel()
+            try:
+                await keep_alive_task
+            except asyncio.CancelledError:
+                pass
         if runner is not None:
             await runner.cleanup()
 
