@@ -656,6 +656,29 @@ def probe_audio(path: Path) -> dict:
     }
 
 
+def extract_cover_thumbnail(src: Path, dst_jpg: Path) -> Optional[Path]:
+    """Extract embedded cover artwork as a crisp 256x256 square JPEG thumbnail for Discord embeds."""
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(src),
+                "-an", "-map", "0:v:0",
+                "-frames:v", "1",
+                "-vf", "scale=256:256:force_original_aspect_ratio=increase,crop=256:256",
+                "-q:v", "4",
+                str(dst_jpg),
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+        )
+        if dst_jpg.exists() and dst_jpg.stat().st_size > 200:
+            return dst_jpg
+    except Exception:
+        pass
+    return None
+
+
 def build_pedalboard_chain(cfg: dict, ir_wav: Path) -> pb.Pedalboard:
     """Build the 48 kHz 32-bit float Spotify Pedalboard mastering chain."""
     dry_plugins: list[pb.Plugin] = []
@@ -996,12 +1019,20 @@ def process_for_discord(
             f"{max_bytes / (1024 * 1024):.1f} MB upload limit even at {chosen_bitrate} MP3."
         )
 
+    cover_path = extract_cover_thumbnail(src, out_dir / "cover.jpg") if info["has_cover"] else None
+    clean_title = clean_track_name(src.name)
+    display_title = info["tags"].get("title", "").strip() or clean_title
+    display_artist = info["tags"].get("artist", "").strip()
+
     return {
         "preset_key": preset_key,
         "cfg": cfg,
         "src": src.name,
+        "title": display_title,
+        "artist": display_artist,
         "dst": dst.name,
         "dst_path": dst,
+        "cover_path": cover_path,
         "format": chosen_format,
         "bitrate": chosen_bitrate,
         "fell_back_from_lossless": fell_back_from_lossless,

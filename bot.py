@@ -37,6 +37,7 @@ from engine import (
     PRESETS,
     StreamingVoiceDSP,
     clean_track_name,
+    extract_cover_thumbnail,
     probe_audio,
     process_for_discord,
     resolve_preset_cfg,
@@ -197,46 +198,96 @@ class GuildVoiceQueue:
             self.current = None
 
 
-def build_result_embed(result: dict, requester: discord.abc.User) -> discord.Embed:
+PRESET_COLORS: dict[str, int] = {
+    "car-bass": 0x8B5CF6,    # Midnight Violet
+    "8d-audio": 0x06B6D4,    # Spatial Cyan
+    "8d-slowed": 0x6366F1,   # Neon Indigo
+    "classic": 0xA855F7,     # Royal Lavender
+    "dreamy": 0x7DD3FC,      # Ice Periwinkle
+    "rnb-hall": 0xEC4899,    # Velvet Rose
+    "vhs-tape": 0xF59E0B,    # Retro Amber
+    "screwed": 0x9333EA,     # Houston Purple
+    "cathedral": 0x38BDF8,   # Ethereal Sky
+    "rainy-night": 0x14B8A6, # Storm Teal
+    "bathroom": 0xD946EF,    # Club Magenta
+    "subtle": 0x94A3B8,      # Soft Slate
+}
+
+PRESET_EMOJI_KEYS: dict[str, str] = {
+    "car-bass": "sr_car_bass",
+    "8d-audio": "sr_8d_audio",
+    "8d-slowed": "sr_8d_slowed",
+    "classic": "sr_classic",
+    "dreamy": "sr_dreamy",
+}
+
+
+def build_result_embed(
+    result: dict,
+    requester: discord.abc.User,
+    bot_ref: Optional[SlowedReverbBot] = None,
+) -> discord.Embed:
     cfg = result["cfg"]
+    preset_key = result["preset_key"]
     preset_label = cfg["label"]
     st = result["semitones"]
-    bitrate_note = (
-        f"{result['format'].upper()} ({result['bitrate']})"
+    bass_db = float(cfg.get("bass_db", 0.0))
+    bass_hz = int(cfg.get("bass_hz", 65))
+    bass_sign = "+" if bass_db >= 0 else ""
+
+    fmt_label = (
+        f"{result['format'].upper()} {result['bitrate']}"
         if result["bitrate"] != "lossless"
-        else f"{result['format'].upper()} (Lossless)"
+        else f"{result['format'].upper()} Lossless"
     )
     if result.get("fell_back_from_lossless"):
-        bitrate_note += " — auto-fitted to server limit"
+        fmt_label += " (fit)"
+
+    accent = PRESET_COLORS.get(preset_key, 0x8B5CF6)
+    emoji_prefix = ""
+    if bot_ref is not None:
+        ekey = PRESET_EMOJI_KEYS.get(preset_key, "sr_car_bass")
+        tag = bot_ref.emoji_markup(ekey)
+        if tag:
+            emoji_prefix = f"{tag} "
+
+    title = result.get("title") or Path(result["dst"]).stem
+    artist = result.get("artist", "").strip()
+    if artist and artist.lower() not in title.lower():
+        title = f"{artist} — {title}"
+
+    desc = f"{emoji_prefix}**{preset_label}** · *{cfg['vibe']}*"
 
     embed = discord.Embed(
-        title=f"🎧 {result['dst']}",
-        description=f"**Preset:** `{result['preset_key']}` — *{preset_label}*\n*{cfg['vibe']}*",
-        color=discord.Color.from_rgb(138, 92, 246),
+        title=title[:256],
+        description=desc,
+        color=discord.Color(accent),
     )
+    avatar_url = requester.display_avatar.url if requester.display_avatar else None
+    embed.set_author(
+        name=f"MASTERED FOR {requester.display_name.upper()}",
+        icon_url=avatar_url,
+    )
+
+    if result.get("cover_path"):
+        embed.set_thumbnail(url="attachment://cover.jpg")
+
     embed.add_field(
-        name="Speed / Pitch",
-        value=f"`{cfg['speed']:.2f}x` (`{st:+.2f} st`)",
+        name="Tempo & Pitch",
+        value=f"**{cfg['speed']:.2f}x** · `{st:+.2f} st`\n`{fmt_duration(result['orig_dur'])}` → **{fmt_duration(result['new_dur'])}**",
         inline=True,
     )
     embed.add_field(
-        name="Duration",
-        value=f"`{fmt_duration(result['orig_dur'])}` → `{fmt_duration(result['new_dur'])}`",
+        name="Tone & Space",
+        value=f"Bass **{bass_sign}{bass_db:.1f} dB** *({bass_hz}Hz)*\nReverb **{cfg['rt60']:.1f}s** · `{cfg['wet_db']:.1f} dB`",
         inline=True,
     )
     embed.add_field(
-        name="Bass / Reverb",
-        value=f"`+{cfg.get('bass_db', 0):.1f} dB` @ {cfg.get('bass_hz', 65)}Hz\nWet `{cfg['wet_db']:.1f} dB` • RT60 `{cfg['rt60']:.1f}s`",
+        name="Master",
+        value=f"**{fmt_label}** · {result['size_mb']:.2f} MB\nRMS `{result['mean_db']}` · Peak `{result['max_db']} dB`",
         inline=True,
     )
-    embed.add_field(
-        name="Mastering Output",
-        value=f"{bitrate_note} • `{result['size_mb']:.2f} MB`\nRMS `{result['mean_db']} dB` • Peak `{result['max_db']} dB`",
-        inline=False,
-    )
-    embed.set_footer(
-        text=f"Requested by {requester.display_name} • 48kHz 32-bit Pedalboard + 33-bit libsoxr"
-    )
+    embed.set_footer(text="48 kHz Studio Pedalboard · libsoxr  •  Quick remix buttons active 15m")
     return embed
 
 
@@ -305,8 +356,10 @@ class QuickRemixView(discord.ui.View):
                         self.out_format,
                         max_bytes,
                     )
-                embed = build_result_embed(result, interaction.user)
-                file = discord.File(str(result["dst_path"]), filename=result["dst"])
+                embed = build_result_embed(result, interaction.user, self.bot)
+                files = [discord.File(str(result["dst_path"]), filename=result["dst"])]
+                if result.get("cover_path"):
+                    files.append(discord.File(str(result["cover_path"]), filename="cover.jpg"))
                 new_view = QuickRemixView(
                     bot=self.bot,
                     cache_token=self.cache_token,
@@ -315,7 +368,7 @@ class QuickRemixView(discord.ui.View):
                     current_bass_db=result["cfg"].get("bass_db", 0.0),
                     out_format=self.out_format,
                 )
-                await interaction.followup.send(embed=embed, file=file, view=new_view)
+                await interaction.followup.send(embed=embed, files=files, view=new_view)
         except Exception as exc:
             log.exception("Quick remix failed")
             await interaction.followup.send(f"Failed to render remix: `{exc}`", ephemeral=True)
@@ -379,6 +432,13 @@ class SlowedReverbBot(discord.Client):
         if emoji is not None:
             return discord.PartialEmoji(name=emoji.name, id=emoji.id, animated=emoji.animated)
         return fallback
+
+    def emoji_markup(self, name: str) -> str:
+        emoji = self.app_emojis.get(name)
+        if emoji is None:
+            return ""
+        prefix = "a" if emoji.animated else ""
+        return f"<{prefix}:{emoji.name}:{emoji.id}>"
 
     async def sync_application_emojis(self) -> None:
         if not EMOJI_DIR.exists():
@@ -582,8 +642,10 @@ async def cmd_slowed(
                     max_bytes,
                 )
 
-            embed = build_result_embed(result, interaction.user)
-            discord_file = discord.File(str(result["dst_path"]), filename=result["dst"])
+            embed = build_result_embed(result, interaction.user, bot)
+            files = [discord.File(str(result["dst_path"]), filename=result["dst"])]
+            if result.get("cover_path"):
+                files.append(discord.File(str(result["cover_path"]), filename="cover.jpg"))
             view = QuickRemixView(
                 bot=bot,
                 cache_token=cached.token,
@@ -592,10 +654,13 @@ async def cmd_slowed(
                 current_bass_db=result["cfg"].get("bass_db", 0.0),
                 out_format=fmt,
             )
-            await interaction.followup.send(embed=embed, file=discord_file, view=view)
+            await interaction.followup.send(embed=embed, files=files, view=view)
     except Exception as exc:
         log.exception("Error in /slowed for %s", audio.filename)
-        await interaction.followup.send(f"Could not process `{audio.filename}`: `{exc}`", ephemeral=True)
+        try:
+            await interaction.followup.send(f"Could not process `{audio.filename}`: `{exc}`", ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 @bot.tree.command(
@@ -603,24 +668,26 @@ async def cmd_slowed(
     description="List all 12 studio slowed, reverb & 8D presets and their DSP settings",
 )
 async def cmd_presets(interaction: discord.Interaction) -> None:
+    hdr_icon = bot.emoji_markup("sr_car_bass")
     embed = discord.Embed(
-        title="🎛️ Studio Slowed + Reverb Presets",
-        description="48 kHz / 32-bit float Pedalboard + 33-bit Chebyshev `libsoxr` varispeed.",
-        color=discord.Color.from_rgb(138, 92, 246),
+        title="Studio Mastering Presets",
+        description=f"{hdr_icon + ' ' if hdr_icon else ''}48 kHz / 32-bit Pedalboard · `libsoxr` varispeed · Binaural 8D",
+        color=discord.Color(0x8B5CF6),
     )
     for key, cfg in PRESETS.items():
         st = 12.0 * math.log2(cfg["speed"])
-        default_tag = " ⭐ *(default)*" if key == "car-bass" else ""
+        default_tag = "  ★" if key == "car-bass" else ""
+        ekey = PRESET_EMOJI_KEYS.get(key)
+        em = (bot.emoji_markup(ekey) + " ") if ekey and bot.emoji_markup(ekey) else ""
         embed.add_field(
-            name=f"`{key}` — {cfg['label']}{default_tag}",
+            name=f"{em}{cfg['label']}{default_tag}",
             value=(
-                f"{cfg['vibe']}\n"
-                f"Speed `{cfg['speed']:.2f}x` (`{st:+.1f} st`) • "
-                f"Bass `+{cfg.get('bass_db', 0):.1f} dB` • "
-                f"RT60 `{cfg['rt60']}s` ({cfg.get('ir_style', 'hall')})"
+                f"*{cfg['vibe']}*\n"
+                f"**{cfg['speed']:.2f}x** (`{st:+.1f} st`) · Bass **+{cfg.get('bass_db', 0):.1f} dB** · RT60 **{cfg['rt60']}s**"
             ),
-            inline=False,
+            inline=True,
         )
+    embed.set_footer(text="Use /slowed or /play and pick any preset from the menu")
     await interaction.response.send_message(embed=embed)
 
 
@@ -743,16 +810,41 @@ async def cmd_play(
             bot.play_next_in_guild(interaction.guild)
 
         vc_bitrate_kbps = max(64, min(256, getattr(target_channel, "bitrate", 64000) // 1000))
+        ekey = PRESET_EMOJI_KEYS.get(preset_key, "sr_car_bass")
+        etag = bot.emoji_markup(ekey)
+        accent = PRESET_COLORS.get(preset_key, 0x22C55E)
+
+        cover_tmp = Path(bot.voice_temp_dir.name) / f"cover_{uuid.uuid4().hex}.jpg"
+        cover_file = None
+        if info.get("has_cover"):
+            extracted = await asyncio.to_thread(extract_cover_thumbnail, src_saved, cover_tmp)
+            if extracted is not None:
+                cover_file = discord.File(str(extracted), filename="cover.jpg")
+
         embed = discord.Embed(
-            title=f"🔊 {status}: {track.title}",
-            description=(
-                f"**Preset:** `{preset_key}` ({track.preset_label}) • `{track.speed:.2f}x`\n"
-                f"**Duration:** `~{fmt_duration(track.duration)}` • **Channel:** {target_channel.mention}"
-            ),
-            color=discord.Color.from_rgb(34, 197, 94),
+            title=track.title[:256],
+            description=f"{etag + ' ' if etag else ''}**{track.preset_label}** · *{cfg['vibe']}*",
+            color=discord.Color(accent),
         )
-        embed.set_footer(text=f"Requested by {track.requested_by} • Live 48kHz -> {vc_bitrate_kbps}kbps Opus")
-        await interaction.followup.send(embed=embed)
+        avatar_url = interaction.user.display_avatar.url if interaction.user.display_avatar else None
+        embed.set_author(
+            name=f"{status.upper()}  •  {interaction.user.display_name.upper()}",
+            icon_url=avatar_url,
+        )
+        if cover_file is not None:
+            embed.set_thumbnail(url="attachment://cover.jpg")
+        embed.add_field(name="Speed", value=f"**{track.speed:.2f}x**", inline=True)
+        embed.add_field(name="Length", value=f"**~{fmt_duration(track.duration)}**", inline=True)
+        embed.add_field(name="Channel", value=target_channel.mention, inline=True)
+        embed.set_footer(text=f"Live 48 kHz Stream · {vc_bitrate_kbps} kbps Opus")
+
+        try:
+            if cover_file is not None:
+                await interaction.followup.send(embed=embed, file=cover_file)
+            else:
+                await interaction.followup.send(embed=embed)
+        finally:
+            cover_tmp.unlink(missing_ok=True)
     except Exception as exc:
         if pre_stream is not None:
             pre_stream.close()
