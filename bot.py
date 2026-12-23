@@ -392,9 +392,20 @@ class SlowedReverbBot(discord.Client):
 
         next_track = gq.queue.popleft()
         gq.current = next_track
+        vc_bitrate_kbps = max(64, min(256, getattr(vc.channel, "bitrate", 64000) // 1000))
+        conn = getattr(vc, "_connection", None)
+        log.info(
+            "VC play in guild %s: %s | bitrate=%dk | dave_v=%s | can_encrypt=%s | mode=%s",
+            guild.id,
+            next_track.title,
+            vc_bitrate_kbps,
+            getattr(conn, "dave_protocol_version", "?"),
+            getattr(conn, "can_encrypt", "?"),
+            getattr(vc, "mode", "?"),
+        )
         source = discord.FFmpegOpusAudio(
             str(next_track.wav_path),
-            bitrate=256,
+            bitrate=vc_bitrate_kbps,
         )
 
         def _after(error: Optional[Exception]) -> None:
@@ -584,10 +595,22 @@ async def cmd_play(
                 )
 
         vc = interaction.guild.voice_client
+        just_connected = False
         if vc is None or not vc.is_connected():
-            vc = await target_channel.connect()
+            vc = await target_channel.connect(self_deaf=True)
+            just_connected = True
         elif vc.channel != target_channel:
             await vc.move_to(target_channel)
+            just_connected = True
+
+        # Wait briefly for Discord's DAVE E2EE session to finish MLS key exchange before sending audio
+        if just_connected:
+            conn = getattr(vc, "_connection", None)
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                if conn is not None and getattr(conn, "can_encrypt", False):
+                    break
+                await asyncio.sleep(0.1)
 
         track = VoiceTrack(
             title=result["title"],
@@ -606,6 +629,7 @@ async def cmd_play(
         else:
             bot.play_next_in_guild(interaction.guild)
 
+        vc_bitrate_kbps = max(64, min(256, getattr(target_channel, "bitrate", 64000) // 1000))
         embed = discord.Embed(
             title=f"🔊 {status}: {track.title}",
             description=(
@@ -614,12 +638,15 @@ async def cmd_play(
             ),
             color=discord.Color.from_rgb(34, 197, 94),
         )
-        embed.set_footer(text=f"Requested by {track.requested_by} • Lossless 48kHz -> 256kbps Opus")
+        embed.set_footer(text=f"Requested by {track.requested_by} • 48kHz -> {vc_bitrate_kbps}kbps Opus")
         await interaction.followup.send(embed=embed)
     except Exception as exc:
         wav_out.unlink(missing_ok=True)
         log.exception("Error in /play")
-        await interaction.followup.send(f"Could not play `{audio.filename}`: `{exc}`", ephemeral=True)
+        try:
+            await interaction.followup.send(f"Could not play `{audio.filename}`: `{exc}`", ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 @bot.tree.command(name="skip", description="Skip the current slowed + reverb track in Voice Chat")
