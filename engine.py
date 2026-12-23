@@ -11,8 +11,10 @@ Built directly from slowed_reverb.py (48 kHz / 32-bit float end-to-end):
 from __future__ import annotations
 
 import gc
+import io
 import math
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -1062,3 +1064,211 @@ def process_for_voice(
         "max_db": round(peak_db, 1),
         "semitones": round(12.0 * math.log2(cfg["speed"]), 2),
     }
+
+
+def resolve_preset_cfg(
+    preset_key: str = "car-bass",
+    speed: Optional[float] = None,
+    bass_db: Optional[float] = None,
+    wet_db: Optional[float] = None,
+    rt60: Optional[float] = None,
+) -> dict:
+    cfg = dict(PRESETS[preset_key])
+    if speed is not None:
+        cfg["speed"] = float(speed)
+    if bass_db is not None:
+        cfg["bass_db"] = float(bass_db)
+    if wet_db is not None:
+        cfg["wet_db"] = float(wet_db)
+    if rt60 is not None:
+        cfg["rt60"] = float(rt60)
+    return cfg
+
+
+class StreamingVoiceDSP(io.RawIOBase):
+    """
+    Real-time streaming DSP pipe for Discord Voice (/play).
+    Streams ffmpeg libsoxr varispeed -> Pedalboard + 8D/wow/rain in 2s chunks -> 48kHz s16le PCM.
+    Starts emitting audio after the very first chunk (~1-3s) instead of waiting for the full song.
+    """
+
+    CHUNK_FRAMES = INTERNAL_SR * 2  # 2 seconds per chunk
+
+    def __init__(self, src: Path, ir_cache: IRCache, cfg: dict, est_total_frames: int) -> None:
+        super().__init__()
+        self._src = src
+        self._ir_cache = ir_cache
+        self._cfg = cfg
+        self._est_total_frames = max(est_total_frames, INTERNAL_SR * 4)
+        self._queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=10)  # up to 20s lookahead
+        self._stop = threading.Event()
+        self._first_ready = threading.Event()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._buf = bytearray()
+        self._eof = False
+        self._error: Optional[Exception] = None
+        self._thread = threading.Thread(target=self._producer, daemon=True, name="voice-dsp-stream")
+        self._thread.start()
+
+    def readable(self) -> bool:
+        return True
+
+    def prime(self, timeout: float = 15.0) -> None:
+        """Wait until the first 2-second chunk is rendered and queued (or error/EOF)."""
+        self._first_ready.wait(timeout=timeout)
+        if self._error is not None:
+            raise self._error
+
+    def _producer(self) -> None:
+        try:
+            cfg = self._cfg
+            ir_wav = self._ir_cache.get_ir(cfg.get("ir_style", "hall"), cfg["rt60"])
+            slowed_sr = int(round(44100 * cfg["speed"]))
+            tail_pad = min(max(cfg["rt60"] * 1.25, 2.5), 5.5)
+            soxr_opts = (
+                "resampler=soxr:precision=24"
+                if FAST_CLOUD_MODE
+                else "resampler=soxr:precision=33:cheby=1"
+            )
+            varispeed_af = (
+                f"aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"asetrate={slowed_sr},"
+                f"aresample={INTERNAL_SR}:{soxr_opts},"
+                f"apad=pad_dur={tail_pad:.2f}"
+            )
+            self._proc = subprocess.Popen(
+                [
+                    "ffmpeg", "-v", "error",
+                    "-i", str(self._src),
+                    "-vn", "-af", varispeed_af,
+                    "-f", "f32le", "-ar", str(INTERNAL_SR), "-ac", "2",
+                    "pipe:1",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            board = build_pedalboard_chain(cfg, ir_wav)
+            safety_limiter = pb.Limiter(threshold_db=-1.0, release_ms=100.0)
+            rain_level = float(cfg["rain_level"]) if cfg.get("rain_level") else 0.0
+            rain_tile = synthesize_rain_tile(sr=INTERNAL_SR) if rain_level > 0.0 else None
+            use_wow = bool(cfg.get("wow_hz") and cfg.get("wow_depth_ms"))
+            stereo_width = cfg.get("stereo_width")
+            autopan_hz = cfg.get("autopan_hz")
+            autopan_depth = cfg.get("autopan_depth", 0.78)
+            binaural_itd_ms = float(cfg.get("binaural_itd_ms", 0.0))
+
+            wow_tail: Optional[np.ndarray] = None
+            pan_tail: Optional[np.ndarray] = None
+            offset = 0
+            chunk_bytes = self.CHUNK_FRAMES * 2 * 4  # stereo float32
+            stdout = self._proc.stdout
+            assert stdout is not None
+
+            while not self._stop.is_set():
+                # Read up to chunk_bytes from ffmpeg stdout
+                parts = []
+                got = 0
+                while got < chunk_bytes and not self._stop.is_set():
+                    data = stdout.read(chunk_bytes - got)
+                    if not data:
+                        break
+                    parts.append(data)
+                    got += len(data)
+                if not parts or self._stop.is_set():
+                    break
+
+                raw = b"".join(parts)
+                usable = (len(raw) // 8) * 8
+                if usable == 0:
+                    break
+                interleaved = np.frombuffer(raw[:usable], dtype=np.float32).reshape(-1, 2)
+                chunk = np.ascontiguousarray(interleaved.T)
+
+                processed = board(chunk, INTERNAL_SR, reset=False)
+                if use_wow:
+                    processed, wow_tail = _apply_tape_wow_chunk(
+                        processed, wow_tail, INTERNAL_SR, cfg["wow_hz"], cfg["wow_depth_ms"], offset
+                    )
+                if stereo_width is not None:
+                    processed = apply_stereo_width(processed, stereo_width)
+                if autopan_hz:
+                    processed, pan_tail = _apply_8d_binaural_chunk(
+                        processed, pan_tail, INTERNAL_SR, autopan_hz, autopan_depth, binaural_itd_ms, offset
+                    )
+                if rain_tile is not None:
+                    processed = _mix_rain_chunk(
+                        processed, rain_tile, rain_level, offset, self._est_total_frames, INTERNAL_SR
+                    )
+
+                processed = safety_limiter(processed, INTERNAL_SR, reset=False)
+                np.clip(processed, -0.98, 0.98, out=processed)
+                pcm16 = (processed.T * 32767.0).astype("<i2").tobytes()
+                offset += processed.shape[1]
+
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(pcm16, timeout=0.2)
+                        self._first_ready.set()
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
+            self._error = exc
+        finally:
+            self._first_ready.set()
+            self._terminate_proc()
+            # Signal EOF without blocking if stopped
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _terminate_proc(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def read(self, size: int = -1) -> bytes:
+        if self._stop.is_set():
+            return b""
+        if size is None or size < 0:
+            size = 16384
+        while len(self._buf) < size and not self._eof:
+            if self._stop.is_set():
+                return b""
+            try:
+                item = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None:
+                self._eof = True
+                break
+            self._buf.extend(item)
+        if not self._buf:
+            return b""
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    def close(self) -> None:
+        self._stop.set()
+        self._terminate_proc()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        super().close()

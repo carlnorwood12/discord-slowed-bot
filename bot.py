@@ -30,7 +30,17 @@ import discord
 from discord import app_commands
 from dotenv import load_dotenv
 
-from engine import AUDIO_EXTS, IRCache, PRESETS, process_for_discord, process_for_voice
+from engine import (
+    AUDIO_EXTS,
+    INTERNAL_SR,
+    IRCache,
+    PRESETS,
+    StreamingVoiceDSP,
+    clean_track_name,
+    probe_audio,
+    process_for_discord,
+    resolve_preset_cfg,
+)
 
 load_dotenv()
 
@@ -141,8 +151,29 @@ class VoiceTrack:
     preset_label: str
     speed: float
     duration: float
-    wav_path: Path
+    src_path: Path
+    cfg: dict
     requested_by: str
+    pre_stream: Optional[StreamingVoiceDSP] = None
+
+
+class StreamingOpusAudio(discord.FFmpegOpusAudio):
+    """FFmpegOpusAudio backed by real-time StreamingVoiceDSP with clean resource teardown."""
+
+    def __init__(self, dsp_stream: StreamingVoiceDSP, *, bitrate: int) -> None:
+        self._dsp_stream = dsp_stream
+        super().__init__(
+            dsp_stream,
+            pipe=True,
+            bitrate=bitrate,
+            before_options="-f s16le -ar 48000 -ac 2",
+        )
+
+    def cleanup(self) -> None:
+        try:
+            self._dsp_stream.close()
+        finally:
+            super().cleanup()
 
 
 class GuildVoiceQueue:
@@ -153,9 +184,15 @@ class GuildVoiceQueue:
     def clear(self) -> None:
         while self.queue:
             t = self.queue.popleft()
-            t.wav_path.unlink(missing_ok=True)
+            if t.pre_stream is not None:
+                t.pre_stream.close()
+                t.pre_stream = None
+            t.src_path.unlink(missing_ok=True)
         if self.current is not None:
-            self.current.wav_path.unlink(missing_ok=True)
+            if self.current.pre_stream is not None:
+                self.current.pre_stream.close()
+                self.current.pre_stream = None
+            self.current.src_path.unlink(missing_ok=True)
             self.current = None
 
 
@@ -384,7 +421,10 @@ class SlowedReverbBot(discord.Client):
         gq = self.get_voice_queue(guild.id)
 
         if gq.current is not None:
-            gq.current.wav_path.unlink(missing_ok=True)
+            if gq.current.pre_stream is not None:
+                gq.current.pre_stream.close()
+                gq.current.pre_stream = None
+            gq.current.src_path.unlink(missing_ok=True)
             gq.current = None
 
         if vc is None or not vc.is_connected() or not gq.queue:
@@ -403,10 +443,14 @@ class SlowedReverbBot(discord.Client):
             getattr(conn, "can_encrypt", "?"),
             getattr(vc, "mode", "?"),
         )
-        source = discord.FFmpegOpusAudio(
-            str(next_track.wav_path),
-            bitrate=vc_bitrate_kbps,
-        )
+
+        dsp_stream = next_track.pre_stream
+        next_track.pre_stream = None
+        if dsp_stream is None:
+            est_frames = int(round(next_track.duration * INTERNAL_SR))
+            dsp_stream = StreamingVoiceDSP(next_track.src_path, self.ir_cache, next_track.cfg, est_frames)
+
+        source = StreamingOpusAudio(dsp_stream, bitrate=vc_bitrate_kbps)
 
         def _after(error: Optional[Exception]) -> None:
             if error:
@@ -577,34 +621,42 @@ async def cmd_play(
     target_channel = interaction.user.voice.channel
     await interaction.response.defer(thinking=True)
 
-    wav_out = Path(bot.voice_temp_dir.name) / f"vc_{uuid.uuid4().hex}.wav"
+    ext = Path(audio.filename).suffix.lower() or ".mp3"
+    src_saved = Path(bot.voice_temp_dir.name) / f"vc_src_{uuid.uuid4().hex}{ext}"
+    pre_stream: Optional[StreamingVoiceDSP] = None
     try:
-        with tempfile.TemporaryDirectory(prefix="slowed_vc_in_") as td:
-            src_path = Path(td) / audio.filename
-            await audio.save(src_path)
-            async with bot.job_semaphore:
-                result = await asyncio.to_thread(
-                    process_for_voice,
-                    src_path,
-                    wav_out,
-                    bot.ir_cache,
-                    preset_key,
-                    speed,
-                    bass_db,
-                    wet_db,
-                )
+        # 1. Join VC immediately (<1s) AND download the uploaded file in parallel
+        async def _ensure_vc() -> tuple[discord.VoiceClient, bool]:
+            existing = interaction.guild.voice_client  # type: ignore[union-attr]
+            if existing is None or not existing.is_connected():
+                return await target_channel.connect(self_deaf=True), True
+            if existing.channel != target_channel:
+                await existing.move_to(target_channel)
+                return existing, True
+            return existing, False
 
-        vc = interaction.guild.voice_client
-        just_connected = False
-        if vc is None or not vc.is_connected():
-            vc = await target_channel.connect(self_deaf=True)
-            just_connected = True
-        elif vc.channel != target_channel:
-            await vc.move_to(target_channel)
-            just_connected = True
+        (vc, just_connected), _ = await asyncio.gather(
+            _ensure_vc(),
+            audio.save(src_saved),
+        )
 
-        # Wait briefly for Discord's DAVE E2EE session to finish MLS key exchange before sending audio
-        if just_connected:
+        # 2. Quick probe & config resolution (<0.2s)
+        info = await asyncio.to_thread(probe_audio, src_saved)
+        if not info["has_audio"]:
+            raise ValueError("Uploaded file does not contain a valid audio stream.")
+
+        cfg = resolve_preset_cfg(preset_key, speed, bass_db, wet_db)
+        tail_pad = min(max(cfg["rt60"] * 1.25, 2.5), 5.5)
+        est_dur = round((info["duration"] / max(cfg["speed"], 0.1)) + tail_pad, 1)
+        est_frames = int(round(est_dur * INTERNAL_SR))
+
+        gq = bot.get_voice_queue(interaction.guild.id)
+        will_play_now = not (vc.is_playing() or vc.is_paused())
+
+        # 3. Prime the first 2-second DSP chunk + wait for DAVE E2EE readiness in parallel (~1-3s)
+        async def _wait_dave() -> None:
+            if not just_connected:
+                return
             conn = getattr(vc, "_connection", None)
             deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
@@ -612,15 +664,26 @@ async def cmd_play(
                     break
                 await asyncio.sleep(0.1)
 
+        if will_play_now:
+            pre_stream = StreamingVoiceDSP(src_saved, bot.ir_cache, cfg, est_frames)
+            await asyncio.gather(
+                asyncio.to_thread(pre_stream.prime, 20.0),
+                _wait_dave(),
+            )
+        else:
+            await _wait_dave()
+
         track = VoiceTrack(
-            title=result["title"],
-            preset_label=result["cfg"]["label"],
-            speed=result["cfg"]["speed"],
-            duration=result["new_dur"],
-            wav_path=wav_out,
+            title=clean_track_name(audio.filename),
+            preset_label=cfg["label"],
+            speed=cfg["speed"],
+            duration=est_dur,
+            src_path=src_saved,
+            cfg=cfg,
             requested_by=interaction.user.display_name,
+            pre_stream=pre_stream,
         )
-        gq = bot.get_voice_queue(interaction.guild.id)
+        pre_stream = None  # ownership transferred to track
         gq.queue.append(track)
 
         status = "Now Playing"
@@ -634,14 +697,16 @@ async def cmd_play(
             title=f"🔊 {status}: {track.title}",
             description=(
                 f"**Preset:** `{preset_key}` ({track.preset_label}) • `{track.speed:.2f}x`\n"
-                f"**Duration:** `{fmt_duration(track.duration)}` • **Channel:** {target_channel.mention}"
+                f"**Duration:** `~{fmt_duration(track.duration)}` • **Channel:** {target_channel.mention}"
             ),
             color=discord.Color.from_rgb(34, 197, 94),
         )
-        embed.set_footer(text=f"Requested by {track.requested_by} • 48kHz -> {vc_bitrate_kbps}kbps Opus")
+        embed.set_footer(text=f"Requested by {track.requested_by} • Live 48kHz -> {vc_bitrate_kbps}kbps Opus")
         await interaction.followup.send(embed=embed)
     except Exception as exc:
-        wav_out.unlink(missing_ok=True)
+        if pre_stream is not None:
+            pre_stream.close()
+        src_saved.unlink(missing_ok=True)
         log.exception("Error in /play")
         try:
             await interaction.followup.send(f"Could not play `{audio.filename}`: `{exc}`", ephemeral=True)
