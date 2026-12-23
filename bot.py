@@ -56,6 +56,7 @@ MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "1" if IS_REND
 REMIX_CACHE_MAX = max(1, int(os.getenv("REMIX_CACHE_MAX", "6" if IS_RENDER else "12")))
 REMIX_CACHE_TTL_S = 900  # 15 minutes
 START_TIME = time.monotonic()
+EMOJI_DIR = Path(__file__).resolve().parent / "assets" / "emojis"
 
 PRESET_CHOICES = [
     app_commands.Choice(name=f"{cfg['label']} ({cfg['speed']:.2f}x)", value=key)
@@ -259,6 +260,15 @@ class QuickRemixView(discord.ui.View):
         self.current_bass_db = current_bass_db
         self.out_format = out_format
 
+        # Apply custom animated Discord Application Emojis when synced
+        self.btn_car_bass.emoji = bot.button_emoji("sr_car_bass", "🚗")
+        self.btn_8d_audio.emoji = bot.button_emoji("sr_8d_audio", "🎧")
+        self.btn_classic.emoji = bot.button_emoji("sr_classic", "🌙")
+        self.btn_dreamy.emoji = bot.button_emoji("sr_dreamy", "☁️")
+        self.btn_8d_slowed.emoji = bot.button_emoji("sr_8d_slowed", "🌀")
+        self.btn_slower.emoji = bot.button_emoji("sr_slower", "🐢")
+        self.btn_more_bass.emoji = bot.button_emoji("sr_bass_boost", "🔊")
+
     async def _rerender(
         self,
         interaction: discord.Interaction,
@@ -362,6 +372,44 @@ class SlowedReverbBot(discord.Client):
         self.voice_queues: dict[int, GuildVoiceQueue] = {}
         self.voice_temp_dir = tempfile.TemporaryDirectory(prefix="slowed_vc_audio_")
         self._warm_task: Optional[asyncio.Task[None]] = None
+        self.app_emojis: dict[str, discord.Emoji] = {}
+
+    def button_emoji(self, name: str, fallback: str) -> discord.PartialEmoji | str:
+        emoji = self.app_emojis.get(name)
+        if emoji is not None:
+            return discord.PartialEmoji(name=emoji.name, id=emoji.id, animated=emoji.animated)
+        return fallback
+
+    async def sync_application_emojis(self) -> None:
+        if not EMOJI_DIR.exists():
+            return
+        try:
+            existing = {e.name: e for e in await self.fetch_application_emojis()}
+            uploaded = 0
+            for path in sorted(EMOJI_DIR.iterdir()):
+                if path.suffix.lower() not in {".gif", ".png", ".webp"}:
+                    continue
+                name = path.stem
+                want_animated = path.suffix.lower() == ".gif"
+                cur = existing.get(name)
+                if cur is not None and (not want_animated or cur.animated):
+                    self.app_emojis[name] = cur
+                    continue
+                if cur is not None:
+                    try:
+                        await cur.delete()
+                    except discord.HTTPException:
+                        pass
+                created = await self.create_application_emoji(name=name, image=path.read_bytes())
+                self.app_emojis[name] = created
+                uploaded += 1
+            log.info(
+                "Custom animated emojis ready (%d active, %d newly uploaded).",
+                len(self.app_emojis),
+                uploaded,
+            )
+        except Exception:
+            log.exception("Failed to sync custom application emojis (falling back to defaults)")
 
     def get_voice_queue(self, guild_id: int) -> GuildVoiceQueue:
         if guild_id not in self.voice_queues:
@@ -378,6 +426,8 @@ class SlowedReverbBot(discord.Client):
             log.exception("Background IR warming failed")
 
     async def setup_hook(self) -> None:
+        await self.sync_application_emojis()
+
         # Warm default preset immediately so /slowed is instant, then warm the rest in the background
         default_cfg = PRESETS["car-bass"]
         await asyncio.to_thread(

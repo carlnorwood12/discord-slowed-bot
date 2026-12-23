@@ -15,6 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY engine.py bot.py ./
+COPY assets ./assets
 
 EXPOSE 10000
 
